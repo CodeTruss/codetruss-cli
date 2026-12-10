@@ -2,7 +2,7 @@ import { readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { loadConfig } from './config.js'
 import {
-  AGENT_EVENTS,
+  agentEvents,
   agentEventMatcher,
   agentHandler,
   agentSettingsPath,
@@ -38,7 +38,7 @@ export {
 async function planAgentHook(root: string, surface: AgentSurface): Promise<HookInstallPlan> {
   const path = agentSettingsPath(root, surface)
   const doc = await readHookDocument(path)
-  for (const event of AGENT_EVENTS) {
+  for (const event of agentEvents(surface)) {
     const groups = eventGroups(doc, path, event)
     removeCodeTrussHandlers(groups)
     const matcher = agentEventMatcher(event)
@@ -118,7 +118,7 @@ async function uninstallAgentHook(root: string, surface: AgentSurface): Promise<
   const path = agentSettingsPath(root, surface)
   const doc = await readHookDocument(path)
   let changed = false
-  for (const event of AGENT_EVENTS) {
+  for (const event of agentEvents(surface)) {
     const groups = eventGroups(doc, path, event)
     const before = JSON.stringify(groups)
     removeCodeTrussHandlers(groups)
@@ -161,7 +161,7 @@ export async function uninstallHooks(root: string, target: string): Promise<void
 async function agentInstalled(root: string, surface: AgentSurface): Promise<boolean> {
   const path = agentSettingsPath(root, surface)
   const doc = await readHookDocument(path)
-  return AGENT_EVENTS.every((event) => eventGroups(doc, path, event).some((group) => group.hooks?.some(isCodeTrussHandler)))
+  return agentEvents(surface).every((event) => eventGroups(doc, path, event).some((group) => group.hooks?.some(isCodeTrussHandler)))
 }
 
 export async function doctorHooks(root: string, target: string): Promise<HookDoctorResult> {

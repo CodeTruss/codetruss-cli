@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { collectLocalMetrics } from '../src/metrics.js'
 import { newSessionId, writeReceipt } from '../src/receipt.js'
@@ -176,6 +177,26 @@ describe('privacy-safe local metrics', () => {
       verifiedReceiptsInWindow: 0,
       agentHookReceiptsInWindow: 0,
     })
+  })
+
+  it('counts receipts from every configured signer and rejects an untrusted signer', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'codetruss-team-metrics-'))
+    const dir = join(root, '.codetruss', 'receipts')
+    git(root, 'init', '--quiet')
+    const publicKeys: string[] = []
+    for (const day of [1, 2, 3]) {
+      process.env.CODETRUSS_SIGNING_KEY = join(root, `signer-${day}.pem`)
+      const receipt = fixture(root, `2026-07-0${day}T12:00:00.000Z`)
+      await writeReceipt(dir, receipt, 'SECRET_DIFF_BYTES')
+      if (day < 3) publicKeys.push(receipt.evidence.publicKey!)
+    }
+    await writeFile(join(root, '.codetruss.yml'), JSON.stringify({ signing: { publicKeys } }))
+
+    const cli = fileURLToPath(new URL('../dist/cli.cjs', import.meta.url))
+    const result = spawnSync(process.execPath, [cli, 'metrics', '--json'], { cwd: root, encoding: 'utf8' })
+
+    expect(result.status, result.stderr).toBe(0)
+    expect(JSON.parse(result.stdout).receipts).toMatchObject({ verified: 2, invalid: 1, activeUtcDays: 2 })
   })
 
   it('uses the closed 144-to-192-hour D7 observation window', async () => {

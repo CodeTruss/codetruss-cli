@@ -82,6 +82,18 @@ function appendBytes(contents: Buffer): Buffer {
 async function safelyEnsureExclude(path: string): Promise<boolean> {
   const lockPath = `${path}.codetruss.lock`
   await assertRegularFileOrMissing(path, 'Git exclude file')
+  const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
+  try {
+    const existing = await open(path, fsConstants.O_RDONLY | noFollow | (fsConstants.O_NONBLOCK ?? 0))
+    try {
+      if (!(await existing.stat()).isFile()) throw new Error(`refusing non-regular Git exclude file ${path}`)
+      if (hasEvidenceExclude(await existing.readFile())) return false
+    } finally {
+      await existing.close()
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
   let lock
   try {
     lock = await open(lockPath, 'wx', 0o600)
@@ -96,7 +108,6 @@ async function safelyEnsureExclude(path: string): Promise<boolean> {
     await lock.writeFile(`${process.pid}\n`, 'ascii')
     await lock.sync()
     await assertRegularFileOrMissing(path, 'Git exclude file')
-    const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
     const handle = await open(
       path,
       fsConstants.O_CREAT | fsConstants.O_APPEND | fsConstants.O_RDWR | noFollow,

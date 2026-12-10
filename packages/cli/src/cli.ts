@@ -827,7 +827,7 @@ async function main(argv = process.argv.slice(2)): Promise<number> {
     return 0
   }
   if (parsed.command === 'metrics') {
-    const metrics = await collectLocalMetrics(root, dir, config.signing.publicKey)
+    const metrics = await collectLocalMetrics(root, dir, config.signing.publicKeys)
     process.stdout.write(parsed.booleans.has('json') ? `${JSON.stringify(metrics, null, 2)}
 ` : renderLocalMetrics(metrics))
     return 0

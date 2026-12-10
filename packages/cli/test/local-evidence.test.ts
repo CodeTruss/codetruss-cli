@@ -38,6 +38,16 @@ function excludePath(root: string): string {
 }
 
 describe('local evidence Git protection', () => {
+  it('does not wait for the exclude lock when the evidence rule is already present', async () => {
+    const root = await repository()
+    const { excludePath } = await ensureLocalEvidenceProtected(root)
+    const lockPath = `${excludePath}.codetruss.lock`
+    await writeFile(lockPath, 'held by another process\n')
+
+    await expect(ensureLocalEvidenceProtected(root)).resolves.toEqual({ excludePath, changed: false })
+    expect(await readFile(lockPath, 'utf8')).toBe('held by another process\n')
+  })
+
   it('adds one local exclude rule idempotently and keeps private evidence out of git add', async () => {
     const root = await repository()
     const first = await ensureLocalEvidenceProtected(root)

@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { CliConfig } from './types.js'
 import { receiptDir } from './config.js'
+import { hookSessionId, verifyReceipt } from './receipt.js'
 import { createExactSnapshotCommit, deleteLegacyHookBaseline, type ExactSnapshotCommit } from './hook-baseline.js'
 import { isWorkingTreeChangedError } from './git-snapshot.js'
 import { classifyPath, isDependencyFile, sensitiveCategory } from './policy.js'
@@ -112,8 +114,10 @@ const MAX_TURN_ID_CHARS = 1_024
 const MAX_SELECTOR_BYTES = 16 * 1024
 const MAX_STATE_BYTES = 256 * 1024
 const MAX_REVIEW_OUTPUT_CHARS = 6_000
-const REVIEW_TIMEOUT_MS = 5 * 60 * 1_000
+// Leave time to write the receipt before the six-minute Stop hook expires.
+export const REVIEW_TIMEOUT_MS = 5 * 60 * 1_000 + 30 * 1_000
 const MAX_EXACT_CAPTURE_ATTEMPTS = 3
+const FAILED_REPAIR_WINDOW_MS = 60 * 60 * 1_000
 const STATE_VERSION_DIR = 'v2'
 const LEGACY_STATE_VERSION_DIR = 'v1'
 const PATH_KEY_HEX_CHARS = 24
@@ -227,25 +231,36 @@ async function stableWorktreeIdentity(root: string): Promise<string> {
   return `git-admin-v1:${hash(identity)}`
 }
 
+async function locateGitState(root: string) {
+  const common = gitDirectory(root, '--git-common-dir')
+  const worktreeIdentity = await stableWorktreeIdentity(root)
+  const hooksRoot = join(common, 'codetruss', 'hooks')
+  const base = join(hooksRoot, STATE_VERSION_DIR, pathKey(resolve(root)))
+  await ensurePrivateDirectory(base)
+  return { base, worktreeIdentity, hooksRoot }
+}
+
 async function gitStateRoot(
   root: string,
   surface: AgentHookSurface,
   sessionId: string,
+  waitForMigration = false,
 ): Promise<PreparedGitState> {
-  const common = gitDirectory(root, '--git-common-dir')
-  const worktreeIdentity = await stableWorktreeIdentity(root)
-  const hooksRoot = join(common, 'codetruss', 'hooks')
-  const state = join(hooksRoot, STATE_VERSION_DIR, pathKey(resolve(root)))
-  await ensurePrivateDirectory(state)
+  const { base, worktreeIdentity, hooksRoot } = await locateGitState(root)
   const now = new Date()
   // One common-dir lock serializes recovery even when the checkout path (and
   // therefore the v2 repository key) changes between hook processes.
-  const migrationLock = await acquireNamedLock(hooksRoot, 'migration.lock', now)
+  let migrationLock = await acquireNamedLock(hooksRoot, 'migration.lock', now)
+  for (const ms of waitForMigration ? [50, 100, 200, 400, 800, 1200, 1600] : []) {
+    if (migrationLock) break
+    await delay(ms)
+    migrationLock = await acquireNamedLock(hooksRoot, 'migration.lock', new Date())
+  }
   if (!migrationLock) {
     return {
-      base: state,
+      base,
       worktreeIdentity,
-      ...(await legacyStateExists(hooksRoot, state, root, worktreeIdentity)
+      ...(await legacyStateExists(hooksRoot, base, root, worktreeIdentity)
         ? { legacyBlockReason: 'legacy hook-state migration is already running; retry after the active hook finishes' }
         : {}),
     }
@@ -253,14 +268,14 @@ async function gitStateRoot(
   try {
     const legacyBlockReason = await migrateLegacyHookState(
       hooksRoot,
-      state,
+      base,
       root,
       worktreeIdentity,
       surface,
       sessionId,
     )
     return {
-      base: state,
+      base,
       worktreeIdentity,
       ...(legacyBlockReason ? { legacyBlockReason } : {}),
     }
@@ -357,10 +372,12 @@ function containedTurnDirectory(sessionDir: string, turnKey: string): string {
   return candidate
 }
 
-async function readStopSelector(sessionDir: string): Promise<{ current: CurrentTurn; turnDir: string }> {
+async function readStopSelector(sessionDir: string, exactTurnId?: string): Promise<{ current: CurrentTurn; turnDir: string }> {
   const sessionInfo = await lstat(sessionDir)
   if (!sessionInfo.isDirectory() || sessionInfo.isSymbolicLink()) throw new Error('hook session is not a safe directory')
-  const current = await readBoundedRegularJson<unknown>(join(sessionDir, 'current.json'), MAX_SELECTOR_BYTES)
+  const current = exactTurnId
+    ? { version: 1, turnKey: pathKey('id:' + exactTurnId), turnId: exactTurnId }
+    : await readBoundedRegularJson<unknown>(join(sessionDir, 'current.json'), MAX_SELECTOR_BYTES)
   if (!exactCurrentTurn(current)) throw new Error('current selector must be an exact version 1 object with a 24-hex turn key')
   const turnDir = containedTurnDirectory(sessionDir, current.turnKey)
   const turnInfo = await lstat(turnDir)
@@ -465,9 +482,11 @@ async function pruneTurnState(root: string, sessionDir: string, worktreeIdentity
   turns.sort((left, right) => right.mtimeMs - left.mtimeMs)
   let retained = 0
   for (const turn of turns) {
-    if (turn.state?.turnKey === current?.turnKey) continue
     if (!turn.state || turn.state.worktreeIdentity !== worktreeIdentity) continue
     if (await turnHasLiveLease(turn.path, turn.state)) continue
+    const now = new Date()
+    if (expiredCodexRepair(turn.state, now)) await retireExpiredRepair(root, turn.path, turn.state, now)
+    if (turn.state.turnKey === current?.turnKey) continue
     if (retained++ < keep) continue
     if (turn.state?.baselineRef) deleteLegacyStateRefs(root, turn.state.baselineRef)
     await rm(turn.path, { recursive: true, force: true })
@@ -1417,12 +1436,47 @@ async function acquireNamedLock(
   return undefined
 }
 
+function completedPass(state?: HookState): boolean {
+  return state?.status === 'completed' && validHookResult(state.result) && state.result.verdict === 'PASS'
+}
+
+function pendingCodexRepair(state: HookState): boolean {
+  return state.surface === 'codex' && state.status === 'reviewing'
+    && validHookResult(state.result) && state.result.verdict === 'FAILED'
+}
+
+function expiredCodexRepair(state: HookState, now: Date): boolean {
+  return pendingCodexRepair(state) && !(now.getTime() - Date.parse(state.updatedAt) < FAILED_REPAIR_WINDOW_MS)
+}
+
+async function reviewedFinalTree(root: string, config: CliConfig, state: HookState): Promise<{ tree: string; head: string }> {
+  const { finalCommit, finalHead, reviewAttemptId: attemptId } = state
+  if (!finalCommit || typeof finalHead !== 'string' || !attemptId
+    || attemptId !== reviewAttemptId(state, finalCommit, finalHead)) {
+    throw new Error('completed turn has no exact review attempt to continue')
+  }
+  const directory = receiptDir(root, config)
+  const id = hookSessionId(new Date(state.createdAt), attemptId)
+  for (const extension of ['.json', '.md', '.patch', '.sig']) {
+    const info = await lstat(join(directory, id + extension))
+    if (!info.isFile() || info.isSymbolicLink()) throw new Error('completed turn receipt is not a safe regular file')
+  }
+  const receipt = await verifyReceipt(directory, id, config.signing.publicKeys)
+  if (receipt.sessionId !== id || receipt.verdict !== 'PASS'
+    || receipt.invocation?.kind !== 'agent_hook' || receipt.invocation.surface !== 'codex'
+    || receipt.endCommit !== finalHead || hash(receipt.task) !== state.taskHash || !receipt.git?.finalTree) {
+    throw new Error('signed receipt does not match this completed Codex turn')
+  }
+  return { tree: receipt.git.finalTree, head: finalHead }
+}
+
 async function capturePromptBaseline(
   root: string,
   surface: AgentHookSurface,
   input: HookInput,
   config: CliConfig,
   dependencies: HookRuntimeDependencies,
+  beforeFirstTool = false,
 ): Promise<HookOutput | undefined> {
   const sessionId = asNonEmptyString(input.session_id)
   const task = inputTask(input)
@@ -1434,7 +1488,7 @@ async function capturePromptBaseline(
   } catch (error) {
     return captureNotice(`CodeTruss could not capture an exact turn baseline: ${safeError(error)}.`)
   }
-  const prepared = await gitStateRoot(root, surface, sessionId)
+  const prepared = await gitStateRoot(root, surface, sessionId, beforeFirstTool)
   if (prepared.legacyBlockReason) {
     return captureNotice(`CodeTruss could not safely migrate private hook evidence: ${prepared.legacyBlockReason}.`)
   }
@@ -1451,6 +1505,7 @@ async function capturePromptBaseline(
   const now = dependencies.now?.() ?? new Date()
   const lock = await acquireNamedLock(turnDir, 'capture.lock', now)
   if (!lock) return captureNotice('CodeTruss exact baseline capture is already running for this agent turn.')
+  let continuationLock: NamedLockLease | undefined
   try {
     const contextPath = turnContextPath(turnDir)
     const storePath = turnObjectStorePath(turnDir)
@@ -1460,11 +1515,33 @@ async function capturePromptBaseline(
     } catch (error) {
       return captureNotice(`CodeTruss refused to replace unsafe or invalid existing turn state: ${safeError(error)}.`)
     }
-    if (existing && (!exactStateIdentity(existing, surface, hash(sessionId), [turnKey], prepared.worktreeIdentity)
+    if (existing !== undefined && (!exactStateIdentity(existing, surface, hash(sessionId), [turnKey], prepared.worktreeIdentity)
       || existing.turnId !== turnId)) {
       return captureNotice('CodeTruss refused to replace hook evidence whose session, surface, turn, or stable Git worktree ownership cannot be proven.')
     }
-    if (existing && existing.taskHash !== hash(task)) {
+    let previousFinal: { tree: string; head: string } | undefined
+    if (surface === 'codex' && turnId && existing && completedPass(existing)) {
+      continuationLock = await acquireStopLock(turnDir, now)
+      if (!continuationLock) return captureNotice('CodeTruss is finishing the previous review; retry the tool after it completes.')
+      // A crash or refusal here must leave Stop with the old receipt and a blocked continuation.
+      await writePrivateJson(statePath, { ...existing, error: 'CodeTruss has not established the continuation baseline. Retry the tool or start a fresh turn.' })
+      try {
+        previousFinal = await reviewedFinalTree(root, config, existing)
+      } catch (error) {
+        const message = 'CodeTruss could not verify the completed turn before continuing: ' + safeError(error)
+        await writePrivateJson(statePath, { ...existing, error: message })
+        return captureNotice(message)
+      }
+    }
+    if (beforeFirstTool && !previousFinal) {
+      const selector = await readBoundedRegularJson<CurrentTurn>(currentPath, MAX_SELECTOR_BYTES)
+      const hasOtherEvidence = (await readdir(turnDir)).some(name => name !== 'capture.lock')
+      if (existing !== undefined || hasOtherEvidence || selector?.turnKey === turnKey
+        || (selector !== undefined && !exactCurrentTurn(selector))) {
+        return captureNotice('CodeTruss found prior or incomplete turn evidence and refused to capture a new baseline. Retry after capture completes or start a fresh turn.')
+      }
+    }
+    if (existing && !previousFinal && existing.taskHash !== hash(task)) {
       return captureNotice('CodeTruss refused to reuse exact turn evidence for a different prompt task.')
     }
     if (exactStateIdentity(existing, surface, hash(sessionId), [turnKey], prepared.worktreeIdentity)
@@ -1483,6 +1560,9 @@ async function capturePromptBaseline(
         // under this exclusive lock before allowing the turn to proceed.
       }
     }
+    if (existing && !previousFinal && surface === 'codex' && turnId && existing.status !== 'failed') {
+      return captureNotice('CodeTruss preserved the existing exact turn evidence. Finish the review or start a fresh turn.')
+    }
     if (existing?.baselineRef) deleteLegacyStateRefs(root, existing.baselineRef)
     const initial: HookState = {
       version: 1,
@@ -1499,10 +1579,13 @@ async function capturePromptBaseline(
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
     }
-    await writePrivateJson(statePath, initial)
-    await writePrivateJson(currentPath, { version: 1, turnKey, ...(turnId ? { turnId } : {}) } satisfies CurrentTurn)
+    if (!previousFinal) {
+      await writePrivateJson(statePath, initial)
+      await writePrivateJson(currentPath, { version: 1, turnKey, ...(turnId ? { turnId } : {}) } satisfies CurrentTurn)
+    }
     let objectStore: PrivateGitObjectStore | undefined
     try {
+      if (previousFinal) await cleanupTurnEvidence(root, turnDir)
       objectStore = await initializePrivateGitObjectStore(root, storePath)
       const baseline = await captureExactSnapshot(
         root,
@@ -1510,6 +1593,9 @@ async function capturePromptBaseline(
         objectStore,
         dependencies.captureBaseline ?? createExactSnapshotCommit,
       )
+      if (previousFinal && (baseline.tree !== previousFinal.tree || baseline.head !== previousFinal.head)) {
+        throw new Error('the checkout changed since the signed review. Start a fresh turn with those changes accounted for')
+      }
       const context: HookTurnContext = {
         version: 1,
         surface,
@@ -1529,6 +1615,9 @@ async function capturePromptBaseline(
         status: 'ready',
         updatedAt: (dependencies.now?.() ?? new Date()).toISOString(),
       }
+      if (previousFinal) {
+        await writePrivateJson(currentPath, { version: 1, turnKey, ...(turnId ? { turnId } : {}) } satisfies CurrentTurn)
+      }
       await writePrivateJson(statePath, ready)
       return undefined
     } catch (error) {
@@ -1536,6 +1625,10 @@ async function capturePromptBaseline(
       try { await objectStore?.cleanup() } catch (cleanupFailure) { cleanupError = safeError(cleanupFailure) }
       await rm(contextPath, { force: true })
       const message = `CodeTruss could not capture an exact turn baseline: ${safeError(error)}${cleanupError ? ` Private snapshot cleanup is pending: ${cleanupError}` : ''}`
+      if (previousFinal && existing) {
+        await writePrivateJson(statePath, { ...existing, error: message })
+        return captureNotice(message)
+      }
       await writePrivateJson(statePath, {
         ...initial,
         task: undefined,
@@ -1547,7 +1640,8 @@ async function capturePromptBaseline(
       return captureNotice(message)
     }
   } finally {
-    await releaseNamedLock(lock)
+    try { if (continuationLock) await releaseNamedLock(continuationLock) }
+    finally { await releaseNamedLock(lock) }
   }
 }
 
@@ -1904,6 +1998,39 @@ async function cleanupTurnEvidence(root: string, turnDir: string): Promise<void>
   await rm(join(turnDir, 'review-results'), { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
 }
 
+function cleanupPendingState(state: HookState, result: NonNullable<HookState['result']>): HookState {
+  return {
+    ...state,
+    task: undefined,
+    baselineDirtyFiles: undefined,
+    status: 'cleanup_pending',
+    result,
+    error: 'Private snapshot cleanup is pending.',
+  }
+}
+
+async function retireExpiredRepair(root: string, turnDir: string, expected: HookState, now: Date): Promise<void> {
+  const lock = await acquireStopLock(turnDir, now)
+  if (!lock) return
+  const statePath = join(turnDir, 'state.json')
+  try {
+    const state = await readBoundedRegularJson<HookState>(statePath, MAX_STATE_BYTES)
+    if (!state?.result || !expected.worktreeIdentity
+      || !exactStateIdentity(state, expected.surface, expected.sessionHash, [basename(turnDir)], expected.worktreeIdentity)
+      || state.turnId !== expected.turnId || !expiredCodexRepair(state, now)) return
+    const pending = cleanupPendingState(state, state.result)
+    await writePrivateJson(statePath, pending)
+    try {
+      await cleanupTurnEvidence(root, turnDir)
+      await writePrivateJson(statePath, { ...pending, status: 'completed', error: undefined, updatedAt: now.toISOString() } satisfies HookState)
+    } catch (error) {
+      await writePrivateJson(statePath, { ...pending, error: 'Private snapshot cleanup is pending: ' + safeError(error) })
+    }
+  } finally {
+    await releaseNamedLock(lock)
+  }
+}
+
 function exactStopState(
   state: HookState | undefined,
   surface: AgentHookSurface,
@@ -1931,7 +2058,8 @@ function reviewAttemptId(state: HookState, finalCommit: string, finalHead: strin
 }
 
 function lockedStopOutput(input: HookInput, state: HookState): HookOutput {
-  if (validHookResult(state.result)) {
+  // A PASS read before taking the lock can belong to an earlier continuation segment.
+  if (validHookResult(state.result) && (state.surface !== 'codex' || state.result.verdict !== 'PASS')) {
     return stopReviewOutput(
       input,
       state.result,
@@ -1943,6 +2071,7 @@ function lockedStopOutput(input: HookInput, state: HookState): HookOutput {
 }
 
 function terminalStopOutput(input: HookInput, state: HookState): HookOutput | undefined {
+  if (state.surface === 'codex' && completedPass(state) && state.error) return stopFailureOutput(input, state.error)
   if (validHookResult(state.result)) return stopReviewOutput(input, state.result)
   return stopFailureOutput(input, state.error ?? 'CodeTruss hook review ended without a valid persisted result.')
 }
@@ -1974,17 +2103,17 @@ async function reviewAtStop(
   const sessionDir = sessionStateDir(base, surface, sessionId)
   let selection: { current: CurrentTurn; turnDir: string }
   try {
-    selection = await readStopSelector(sessionDir)
+    selection = await readStopSelector(sessionDir, surface === 'codex' ? inputId : undefined)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       return stopFailureOutput(input, 'CodeTruss hook review did not run: no exact baseline was captured for this agent turn.')
     }
     return stopFailureOutput(input, `CodeTruss hook review did not run: unsafe or invalid current selector: ${safeError(error)}.`)
   }
-  const { current, turnDir } = selection
-  if (inputId && inputId !== current.turnId) {
+  if (inputId && inputId !== selection.current.turnId) {
     return stopFailureOutput(input, 'CodeTruss hook review did not run: the Stop event does not match the captured agent turn baseline.')
   }
+  const { current, turnDir } = selection
   const statePath = join(turnDir, 'state.json')
   let state: HookState | undefined
   try {
@@ -1996,22 +2125,6 @@ async function reviewAtStop(
     return stopFailureOutput(input, 'CodeTruss hook review did not run: selected state does not exactly match this session, surface, turn, and stable Git worktree identity.')
   }
   const now = dependencies.now?.() ?? new Date()
-  if (state.status === 'completed' || (state.status === 'failed' && state.result)) {
-    const replayLock = await acquireStopLock(turnDir, now)
-    if (!replayLock) return lockedStopOutput(input, state)
-    await releaseNamedLock(replayLock)
-    return terminalStopOutput(input, state)
-  }
-  if (hasBackgroundTasks(input)) return undefined
-  if (state.status === 'failed') return terminalStopOutput(input, state)
-  if (state.status === 'capturing') {
-    return stopFailureOutput(input, 'CodeTruss hook review did not run: exact baseline capture is still in progress for this turn.')
-  }
-  if (state.status !== 'cleanup_pending' && (state.objectStoreVersion !== 1 || !state.baselineCommit
-    || !state.contextSha256 || !state.baselineDirtyFiles || state.task === undefined)) {
-    const detail = state?.error ? ` ${state.error}` : ''
-    return stopFailureOutput(input, `CodeTruss hook review did not run: exact baseline evidence is missing.${detail}`)
-  }
   const lock = await acquireStopLock(turnDir, now)
   if (!lock) return lockedStopOutput(input, state)
   try {
@@ -2020,7 +2133,21 @@ async function reviewAtStop(
       return stopFailureOutput(input, 'CodeTruss hook review stopped because state ownership changed while acquiring its exclusive lock.')
     }
     state = lockedState
-    if (state.status === 'completed' || state.status === 'failed') return terminalStopOutput(input, state)
+    if (state.status === 'completed' || (state.status === 'failed' && state.result)) return terminalStopOutput(input, state)
+    if (hasBackgroundTasks(input)) return undefined
+    if (state.status === 'failed') return terminalStopOutput(input, state)
+    if (state.status === 'capturing') {
+      return stopFailureOutput(input, 'CodeTruss hook review did not run: exact baseline capture is still in progress for this turn.')
+    }
+    if (state.status !== 'cleanup_pending' && (state.objectStoreVersion !== 1 || !state.baselineCommit
+      || !state.contextSha256 || !state.baselineDirtyFiles || state.task === undefined)) {
+      const detail = state.error ? ' ' + state.error : ''
+      return stopFailureOutput(input, 'CodeTruss hook review did not run: exact baseline evidence is missing.' + detail)
+    }
+    if (state.result && expiredCodexRepair(state, now)) {
+      state = cleanupPendingState(state, state.result)
+      await writePrivateJson(statePath, state)
+    }
     if (state.status === 'cleanup_pending') {
       if (!validHookResult(state.result)) {
         return stopFailureOutput(input, 'CodeTruss review evidence cleanup is pending, but its persisted result is invalid; preserving evidence for recovery.')
@@ -2068,8 +2195,9 @@ async function reviewAtStop(
       let finalCommit: string
       let finalHead: string
       let attemptId: string
-      if (state.status === 'ready') {
-        if (state.finalCommit || state.finalHead || state.reviewAttemptId) {
+      const repair = pendingCodexRepair(state)
+      if (state.status === 'ready' || repair) {
+        if (!repair && (state.finalCommit || state.finalHead || state.reviewAttemptId)) {
           throw new Error('ready hook state contains an unexpected partial final review identity')
         }
         const final = await captureExactSnapshot(
@@ -2079,14 +2207,20 @@ async function reviewAtStop(
           dependencies.captureBaseline ?? createExactSnapshotCommit,
         )
         objectStore.assertObjectId(final.commit, 'final snapshot commit')
-        finalCommit = final.commit
+        const sameFinal = repair && state.finalCommit && final.head === state.finalHead
+          && final.tree === runGitText(root, ['rev-parse', '--verify', state.finalCommit + '^{tree}'], { env: objectStore.readEnvironment() }).trim()
+        finalCommit = sameFinal && state.finalCommit ? state.finalCommit : final.commit
         finalHead = final.head
         attemptId = reviewAttemptId(state, finalCommit, finalHead)
+        if (sameFinal && attemptId !== state.reviewAttemptId) {
+          throw new Error('failed hook review attempt does not match its immutable evidence')
+        }
         state = {
           ...state,
           finalCommit,
           finalHead,
           reviewAttemptId: attemptId,
+          result: undefined,
           status: 'reviewing',
           updatedAt: (dependencies.now?.() ?? new Date()).toISOString(),
         }
@@ -2151,13 +2285,19 @@ async function reviewAtStop(
         `${summary.message}\nCodeTruss preserved the exact private evidence; retry Stop to complete this same review attempt.`,
       )
     }
+    if (surface === 'codex' && summary.verdict === 'FAILED' && input.stop_hook_active !== true) {
+      // Stop asks for a recovery pass. Keep the original baseline only until
+      // that pass is reviewed so the failing changes remain in the next diff.
+      await writePrivateJson(statePath, {
+        ...state,
+        result: summary,
+        error: undefined,
+        updatedAt: (dependencies.now?.() ?? new Date()).toISOString(),
+      } satisfies HookState)
+      return stopReviewOutput(input, summary)
+    }
     const cleanupPending: HookState = {
-      ...state,
-      task: undefined,
-      baselineDirtyFiles: undefined,
-      status: 'cleanup_pending',
-      result: summary,
-      error: 'Private snapshot cleanup is pending.',
+      ...cleanupPendingState(state, summary),
       updatedAt: (dependencies.now?.() ?? new Date()).toISOString(),
     }
     // Persist the review outcome before deleting its object database. A crash
@@ -2183,6 +2323,90 @@ async function reviewAtStop(
   }
 }
 
+async function readToolBaseline(turnDir: string): Promise<HookState | undefined> {
+  const statePath = join(turnDir, 'state.json')
+  let state = await readBoundedRegularJson<HookState>(statePath, MAX_STATE_BYTES)
+  for (const ms of [50, 100, 200, 400, 800, 1200, 1600, 2000, 2400, 3000]) {
+    if (state !== undefined && state?.status !== 'capturing' && !completedPass(state)) return state
+    const lock = await lockObservation(join(turnDir, 'capture.lock'))
+    if (!lock || !processExists(lock.pid)) return readBoundedRegularJson<HookState>(statePath, MAX_STATE_BYTES)
+    await delay(ms)
+    state = await readBoundedRegularJson<HookState>(statePath, MAX_STATE_BYTES)
+  }
+  return state
+}
+
+// Codex can start a follow-up turn without UserPromptSubmit. Capture before its first tool,
+// and never move an existing turn's baseline forward after tools have executed.
+async function captureBeforeTool(root: string, surface: AgentHookSurface, input: HookInput, config: CliConfig, dependencies: HookRuntimeDependencies): Promise<HookOutput | undefined> {
+  const deny = (reason: string): HookOutput => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } })
+  try {
+    const sessionId = asNonEmptyString(input.session_id)
+    const turnId = inputTurnId(input)
+    if (!sessionId || !turnId) return deny('CodeTruss needs session_id and turn_id to capture this tool baseline.')
+    // An existing exact snapshot can be checked without taking the migration lock.
+    const prepared = await locateGitState(root)
+    const sessionDir = sessionStateDir(prepared.base, surface, sessionId)
+    const turnKey = pathKey(`id:${turnId}`)
+    const turnDir = containedTurnDirectory(sessionDir, turnKey)
+    await ensurePrivateDirectory(sessionDir)
+    await ensurePrivateDirectory(turnDir)
+    let state = await readToolBaseline(turnDir)
+    if (state === undefined || completedPass(state)) {
+      const output = await capturePromptBaseline(root, surface, { ...input, prompt: '[automatic continuation] baseline captured before first tool' }, config, dependencies, true)
+      if (!output) return undefined
+      // Another tool can win the capture after our first read.
+      state = await readToolBaseline(turnDir)
+      if (state === undefined || state.status === 'completed') {
+        return deny(String(output.systemMessage ?? 'CodeTruss could not capture the tool baseline.'))
+      }
+    }
+    if (!state || typeof state !== 'object' || Array.isArray(state)) return deny('CodeTruss existing baseline state is malformed; it will not be recaptured.')
+    if (!exactStateIdentity(state, surface, hash(sessionId), [turnKey], prepared.worktreeIdentity) || state.turnId !== turnId) {
+      return deny('CodeTruss tool baseline belongs to a different session, turn, or worktree.')
+    }
+    const repair = pendingCodexRepair(state)
+    const now = dependencies.now?.() ?? new Date()
+    if (repair && expiredCodexRepair(state, now)) {
+      await retireExpiredRepair(root, turnDir, state, now)
+      return deny('CodeTruss failed-review recovery expired. Start a fresh turn and verify the full remaining diff.')
+    }
+    if (repair) {
+      const lock = await lockObservation(join(turnDir, 'stop.lock'))
+      if (lock && processExists(lock.pid)) return deny('CodeTruss is still reviewing this turn. Retry after the review completes.')
+    }
+    if ((!repair && state.status !== 'ready') || state.objectStoreVersion !== 1
+      || typeof state.baselineCommit !== 'string' || !/^[a-f0-9]{40,64}$/u.test(state.baselineCommit)
+      || typeof state.contextSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(state.contextSha256)) {
+      return deny('CodeTruss baseline is unavailable for this tool. Retry after capture completes or start a fresh turn.')
+    }
+    const objectStore = await openPrivateGitObjectStore(root, turnObjectStorePath(turnDir))
+    objectStore.assertObjectId(state.baselineCommit, 'baseline snapshot commit')
+    if (runGitText(root, ['cat-file', '-t', state.baselineCommit], { env: objectStore.readEnvironment() }).trim() !== 'commit') {
+      return deny('CodeTruss baseline is not a Git commit.')
+    }
+    const context = await readHookTurnContext(turnContextPath(turnDir), state.contextSha256)
+    if (repair) {
+      if (!state.finalCommit || typeof state.finalHead !== 'string' || !state.reviewAttemptId
+        || state.reviewAttemptId !== reviewAttemptId(state, state.finalCommit, state.finalHead)) {
+        return deny('CodeTruss failed review is missing its exact final snapshot.')
+      }
+      objectStore.assertObjectId(state.finalCommit, 'failed final snapshot commit')
+      const resultPath = await prepareReviewResultPath(turnDir, state.reviewAttemptId)
+      const result = await readVerifiedReviewResult(root, context, turnDir, resultPath, state.reviewAttemptId)
+      if (result.verdict !== 'FAILED') return deny('CodeTruss recovery requires an exact failed review result.')
+    } else if (state.finalCommit || state.finalHead || state.reviewAttemptId) {
+      return deny('CodeTruss ready baseline contains a partial final review identity.')
+    }
+    if (!isStringArray(state.baselineDirtyFiles) || JSON.stringify(context.baselineDirtyFiles) !== JSON.stringify(state.baselineDirtyFiles)) return deny('CodeTruss baseline file evidence could not be verified.')
+    if (context.task !== state.task || state.taskHash !== hash(context.task)) return deny('CodeTruss baseline task integrity could not be verified.')
+    await writePrivateJson(join(sessionDir, 'current.json'), { version: 1, turnKey, turnId } satisfies CurrentTurn)
+    return undefined
+  } catch (error) {
+    return deny(`CodeTruss could not establish an exact pre-tool baseline: ${safeError(error)}`)
+  }
+}
+
 export async function handleAgentHook(
   root: string,
   surface: AgentHookSurface,
@@ -2192,6 +2416,7 @@ export async function handleAgentHook(
 ): Promise<HookOutput | undefined> {
   const event = hookEvent(input)
   if (event === 'UserPromptSubmit') return capturePromptBaseline(root, surface, input, config, dependencies)
+  if (event === 'PreToolUse' && surface === 'codex') return captureBeforeTool(root, surface, input, config, dependencies)
   if (event === 'PostToolUse') return fastPathFeedback(root, surface, input, config)
   if (event === 'Stop') {
     try {
@@ -2229,7 +2454,8 @@ export async function dispatchAgentHook(root: string, surface: AgentHookSurface,
     const event = hookEvent(input)
     const output = event === 'UserPromptSubmit'
       ? blockDecision(message)
-      : event === 'Stop' ? stopFailureOutput(input, message) : systemMessage(message)
+      : event === 'PreToolUse' ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: message } }
+        : event === 'Stop' ? stopFailureOutput(input, message) : systemMessage(message)
     process.stdout.write(`${JSON.stringify(output)}\n`)
     return 0
   }

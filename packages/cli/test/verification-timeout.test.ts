@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { allocatedVerificationTimeout, runVerification } from '../src/git.js'
+import { allocatedVerificationTimeout, INTERNAL_HOOK_WORK_BUDGET_MS, runVerification } from '../src/git.js'
 
 const temporaryDirectories: string[] = []
 
@@ -22,6 +22,26 @@ describe('verification command lifecycle', () => {
     expect(allocatedVerificationTimeout(600_000, 0, 1)).toBe(300_000)
     expect(allocatedVerificationTimeout(210_000, 210_001, 3)).toBe(0)
     expect(() => allocatedVerificationTimeout(210_000, 30_000, 0)).toThrow(/positive integer/)
+  })
+
+  it('fits the measured Remeni hook workload inside the internal deadline', () => {
+    // Standalone durations for typecheck, Jest, and Deno. The 37.511s lead-in and
+    // 11.806s per-snapshot overhead are solved from the 74.524s/62.718s the old
+    // 210s budget actually allocated, so the old case replays the real failure.
+    const durations = [11_635, 79_215, 120_246]
+    const replay = (budgetMs: number) => {
+      let now = 37_511
+      return durations.map((durationMs, index) => {
+        if (index > 0) now += 11_806
+        const allocated = allocatedVerificationTimeout(budgetMs, now, durations.length - index)
+        now += Math.min(durationMs, allocated)
+        return allocated
+      })
+    }
+
+    expect(replay(210_000)).toEqual([57_496, 74_524, 62_718])
+    const allocations = replay(INTERNAL_HOOK_WORK_BUDGET_MS)
+    allocations.forEach((allocated, index) => expect(allocated).toBeGreaterThan(durations[index]! + 20_000))
   })
 
   it('returns a bounded, deterministic timeout failure', async () => {

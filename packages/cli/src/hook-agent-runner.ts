@@ -32,6 +32,9 @@ function safeFailure(input, message) {
     stopHookActive = /"stop_hook_active"\\s*:\\s*true/.test(prefix)
   }
   const text = ('CodeTruss hook failed safely: ' + message).slice(0, 9000)
+  if (event === 'PreToolUse') {
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: text } }
+  }
   if (event === 'UserPromptSubmit' || (event === 'Stop' && !stopHookActive)) {
     return { decision: 'block', reason: text }
   }

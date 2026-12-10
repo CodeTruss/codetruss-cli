@@ -5,6 +5,13 @@ checksums are published at <https://codetruss.com/downloads/codetruss-cli-latest
 
 ## Unreleased
 
+## 0.2.65 — 2026-12-10
+
+- `codetruss metrics` counts receipts signed by any of the repository's trusted keys.
+- Codex captures a baseline before the first tool on a continuation, resumes from a verified prior review, and keeps failed review evidence available for bounded repair.
+- Stop reviews give verification five minutes and retain time to write the receipt before the host deadline.
+- The local scanner preserves executable expressions after TypeScript assertions. Repeated local evidence checks no longer acquire the Git exclude lock once the rule is present.
+
 ## 0.2.64 — 2026-08-14
 
 - **`codetruss journal` turns receipts into the deliverable.** A 2026-08-14
