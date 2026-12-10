@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "version": "0.2.62",
-  "websiteArchive": "https://codetruss.com/downloads/codetruss-cli-0.2.62.tgz",
-  "archiveSha256": "35ad8c84288014ced4a184e702480bd478310e9c990fe18498c0e1038388e8a9",
-  "sbomSha256": "4d5b7fb2eeaf1a17bb9f9891161b098f5a6dffd53fa7650c30de045d7c456284",
-  "bundleSha256": "eedd132e3ed505ea00aa54b250e2c20caafd7fd30c438ae448fbee5e5ebfe52a"
+  "version": "0.2.65",
+  "websiteArchive": "https://codetruss.com/downloads/codetruss-cli-0.2.65.tgz",
+  "archiveSha256": "c53b954d7e159026be7067658f55f9ba51857f9d4ad2040d4ea7edaef14ab70c",
+  "sbomSha256": "b96b0ea17ed62e3f48a504ab3ad09dc32d90a7185a8f90a1f835589f4e6d1143",
+  "bundleSha256": "104a2d574c2e6a3d6b110f523bba57408d672c1cd806f46f3df8594f3caa6832"
 }

@@ -131,7 +131,7 @@ function d7Signal(receipts: Receipt[], now: Date): LocalMetricsV1['d7'] {
 export async function collectLocalMetrics(
   root: string,
   dir: string,
-  pinnedPublicKey?: string,
+  pinnedPublicKeys?: string[],
   options: LocalMetricsOptions = {},
 ): Promise<LocalMetricsV1> {
   const ids = await receiptIds(dir)
@@ -139,7 +139,7 @@ export async function collectLocalMetrics(
   let invalid = 0
   for (const id of ids) {
     try {
-      const receipt = await verifyReceipt(dir, id, pinnedPublicKey)
+      const receipt = await verifyReceipt(dir, id, pinnedPublicKeys)
       if (!metricsSafeReceipt(receipt, id)) throw new Error('receipt fields are unsafe to aggregate')
       receipts.push(receipt)
     } catch {

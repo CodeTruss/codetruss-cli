@@ -1292,6 +1292,7 @@ class Parser {
       if (depth === 0 && angle === 0) {
         if (this.is(')') || this.is(']') || this.is(',') || this.is(';')) return
         if (this.is('=') || ASSIGN_OPS.has(value)) return
+        if (this.is('??') || this.is('||') || this.is('&&')) return
         if (stopAtArrow && this.is('=>')) return
         if (!expectingType) {
           if (this.is('{') || this.is('(')) return

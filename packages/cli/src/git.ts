@@ -7,7 +7,8 @@ import { runGit, runGitText, streamGit, type GitStreamOptions } from './git-proc
 
 const DEFAULT_DIFF_CAPTURE_BYTES = 20 * 1024 * 1024
 export const VERIFICATION_TIMEOUT_MS = 5 * 60 * 1_000
-export const INTERNAL_HOOK_WORK_BUDGET_MS = 3 * 60 * 1_000 + 30 * 1_000
+// Keep time for the child to write its receipt after the verification deadline.
+export const INTERNAL_HOOK_WORK_BUDGET_MS = 5 * 60 * 1_000
 const VERIFICATION_OUTPUT_MARKER = Buffer.from('\n… output truncated …\n')
 const VERIFICATION_TERMINATION_GRACE_MS = 150
 

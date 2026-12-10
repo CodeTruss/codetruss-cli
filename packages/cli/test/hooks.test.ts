@@ -1,5 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -412,9 +413,11 @@ describe('hook installation', () => {
       expect(healthy.checks).toEqual(expect.arrayContaining([
         expect.objectContaining({ level: 'ok', target: 'pre-commit', message: 'staged-review block is current' }),
         expect.objectContaining({ level: 'ok', target: 'claude', message: 'Stop handler is current' }),
+        expect.objectContaining({ level: 'ok', target: 'codex', message: 'PreToolUse handler is current' }),
         expect.objectContaining({ level: 'ok', target: 'codex', message: 'Stop handler is current' }),
         expect.objectContaining({ level: 'warning', target: 'codex', message: expect.stringContaining('open /hooks') }),
       ]))
+      expect(healthy.checks.some(check => check.target === 'claude' && check.message.includes('PreToolUse'))).toBe(false)
       expect(output.mock.calls.flat().join('')).toContain('doctor\thealthy\t0 error(s), 1 warning(s)')
       await expect(inspectLocalHookHealth(root)).resolves.toEqual({
         preCommit: 'healthy',
@@ -605,17 +608,19 @@ describe('hook installation', () => {
     await writeFile(bin, '#!/bin/sh\ncat >/dev/null\necho simulated-dispatch-failure >&2\nexit 3\n')
     await chmod(bin, 0o755)
     const runner = join(root, '.codetruss', 'hooks', 'agent.cjs')
-    const invoke = (stopHookActive: boolean) => spawnSync(process.execPath, [runner, 'codex'], {
+    const invoke = (stopHookActive: boolean, event = 'Stop') => spawnSync(process.execPath, [runner, 'codex'], {
       cwd: root,
       input: JSON.stringify({
         session_id: 'installed-runner-failure',
         turn_id: 'installed-runner-failure-turn',
-        hook_event_name: 'Stop',
+        hook_event_name: event,
         stop_hook_active: stopHookActive,
       }),
       encoding: 'utf8',
     })
 
+    const preTool = invoke(false, 'PreToolUse')
+    expect(JSON.parse(preTool.stdout)).toMatchObject({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' } })
     const first = invoke(false)
     expect(first.status, first.stderr).toBe(0)
     expect(JSON.parse(first.stdout)).toEqual({
@@ -1033,6 +1038,261 @@ describe('agent hook runtime', () => {
     expect(runReview.mock.calls[0][0].task).toBe('[no prompt] agent turn with no submitted prompt text')
   })
 
+  it('captures a continuation before tools without resetting its baseline', async () => {
+    const root = await repo()
+    const receipt = join(root, '.codetruss', 'receipts', 'continuation.md')
+    await mkdir(dirname(receipt), { recursive: true })
+    await writeFile(receipt, '# test receipt\n')
+    const turn = { session_id: 'goal-session', turn_id: 'goal-turn', cwd: root }
+    const runReview = vi.fn(async (request: HookReviewRequest) => hookReviewResponse(request, 'PASS', 0, receipt))
+    await handleAgentHook(root, 'codex', { ...turn, turn_id: 'previous', hook_event_name: 'UserPromptSubmit', prompt: 'Earlier task' }, config())
+    const firstTool = { ...turn, hook_event_name: 'PreToolUse' }
+    const tools = await Promise.all(Array.from({ length: 4 }, () => handleAgentHook(root, 'codex', firstTool, config())))
+    expect(tools).toEqual([undefined, undefined, undefined, undefined])
+    const dir = stateDir(root, 'codex', turn.session_id)
+    const current = JSON.parse(await readFile(join(dir, 'current.json'), 'utf8'))
+    const state = join(dir, current.turnKey, 'state.json')
+    const baseline = JSON.parse(await readFile(state, 'utf8')).baselineCommit
+    await writeFile(join(root, 'README.md'), 'changed\n')
+    expect(await handleAgentHook(root, 'codex', { ...turn, hook_event_name: 'PreToolUse' }, config())).toBeUndefined()
+    expect(JSON.parse(await readFile(state, 'utf8')).baselineCommit).toBe(baseline)
+    await expect(handleAgentHook(root, 'codex', { ...turn, hook_event_name: 'Stop' }, config(), { runReview })).resolves.toBeUndefined()
+    expect(runReview).toHaveBeenCalledTimes(1)
+    expect(runReview.mock.calls[0][0].task).toContain('automatic continuation')
+  })
+
+  it.each(['unchanged', 'drifted', 'missing receipt evidence'] as const)('continues a signed PASS only from its verified %s final tree', async (kind) => {
+    const root = await realpath(await repo())
+    const signing = generateKeyPairSync('ed25519')
+    const signingKeyPath = join(root, '.git', 'hook-test-signing.pem')
+    await writeFile(signingKeyPath, signing.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 })
+    const approved = config()
+    approved.signing.publicKeys = [signing.publicKey.export({ type: 'spki', format: 'pem' }).toString()]
+    const turn = { session_id: 'same-id-pass', turn_id: 'continuation', cwd: root }
+    const tool = { ...turn, hook_event_name: 'PreToolUse' }
+    const stop = { ...turn, hook_event_name: 'Stop' }
+    const runReview = vi.fn((request: HookReviewRequest) => {
+      const result = spawnSync(process.execPath, [TSX_BIN, CLI_ENTRY, 'review', '--task', request.task, '--base', request.baselineRef, '--final', request.finalRef], {
+        cwd: root,
+        env: { ...process.env, ...hookReviewEnvironment(request), CODETRUSS_SIGNING_KEY: signingKeyPath },
+        encoding: 'utf8',
+      })
+      return { status: result.status, stdout: result.stdout, stderr: result.stderr, error: result.error?.message }
+    })
+    await expect(handleAgentHook(root, 'codex', tool, approved)).resolves.toBeUndefined()
+    await expect(handleAgentHook(root, 'codex', stop, approved, { runReview })).resolves.toBeUndefined()
+    const session = stateDir(root, 'codex', turn.session_id)
+    const current = JSON.parse(await readFile(join(session, 'current.json'), 'utf8'))
+    const statePath = join(session, current.turnKey, 'state.json')
+    const first = JSON.parse(await readFile(statePath, 'utf8'))
+    expect(first).toMatchObject({ status: 'completed', result: { verdict: 'PASS' } })
+    if (kind === 'drifted') {
+      await writeFile(join(root, 'README.md'), 'an unsnapshotted change after review\n')
+      await expect(handleAgentHook(root, 'codex', tool, approved)).resolves.toMatchObject({
+        hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: expect.stringContaining('changed since') },
+      })
+      await expect(handleAgentHook(root, 'codex', stop, approved, { runReview })).resolves.toMatchObject({
+        decision: 'block', reason: expect.stringContaining('changed since'),
+      })
+      expect(JSON.parse(await readFile(statePath, 'utf8')).result).toEqual(first.result)
+      expect(runReview).toHaveBeenCalledTimes(1)
+      await writeFile(join(root, 'README.md'), 'baseline\n')
+      await expect(handleAgentHook(root, 'codex', tool, approved)).resolves.toBeUndefined()
+      await expect(handleAgentHook(root, 'codex', stop, approved, { runReview })).resolves.toBeUndefined()
+      expect(runReview).toHaveBeenCalledTimes(2)
+      return
+    }
+
+    if (kind === 'missing receipt evidence') {
+      await rm(first.result.receiptPath.replace(/\.md$/, '.patch'))
+      await expect(handleAgentHook(root, 'codex', tool, approved)).resolves.toMatchObject({
+        hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: expect.stringContaining('could not verify the completed turn') },
+      })
+      await expect(handleAgentHook(root, 'codex', stop, approved, { runReview })).resolves.toMatchObject({
+        decision: 'block', reason: expect.stringContaining('could not verify the completed turn'),
+      })
+      expect(JSON.parse(await readFile(statePath, 'utf8')).result).toEqual(first.result)
+      expect(runReview).toHaveBeenCalledTimes(1)
+      return
+    }
+    await expect(Promise.all([handleAgentHook(root, 'codex', tool, approved), handleAgentHook(root, 'codex', tool, approved)]))
+      .resolves.toEqual([undefined, undefined])
+    await mkdir(join(root, 'src'))
+    await writeFile(join(root, 'src', 'after-review.ts'), 'export const afterReview = true\n')
+    await expect(handleAgentHook(root, 'codex', stop, approved, { runReview })).resolves.toBeUndefined()
+    expect(runReview).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(await readFile(statePath, 'utf8')).result.receiptPath).not.toBe(first.result.receiptPath)
+  }, 20_000)
+
+  it('selects an explicit Codex Stop without a current selector', async () => {
+    const root = await repo()
+    const turn = { session_id: 'explicit-stop', turn_id: 'anchored', cwd: root }
+    const receipt = join(root, '.codetruss', 'receipts', 'explicit-stop.md')
+    await mkdir(dirname(receipt), { recursive: true })
+    await writeFile(receipt, '# test receipt\n')
+    const runReview = vi.fn(async (request: HookReviewRequest) => hookReviewResponse(request, 'PASS', 0, receipt))
+    await handleAgentHook(root, 'codex', { ...turn, hook_event_name: 'UserPromptSubmit', prompt: 'Exact task' }, config())
+    await rm(join(stateDir(root, 'codex', turn.session_id), 'current.json'))
+    await expect(handleAgentHook(root, 'codex', { ...turn, hook_event_name: 'Stop' }, config(), { runReview })).resolves.toBeUndefined()
+    expect(runReview.mock.calls[0][0].task).toBe('Exact task')
+  })
+
+  it.each(['ready before lock', 'continuation holds lock'] as const)('does not replay an old PASS when a same-ID turn is %s', async (interleave) => {
+    const root = await repo()
+    const turn = { session_id: 'stop-lock-transition', turn_id: 'anchored', cwd: root }
+    const receipt = join(root, '.codetruss', 'receipts', 'stop-lock-transition.md')
+    await mkdir(dirname(receipt), { recursive: true })
+    await writeFile(receipt, '# test receipt\n')
+    await handleAgentHook(root, 'codex', { ...turn, hook_event_name: 'UserPromptSubmit', prompt: 'Original request' }, config())
+    const session = stateDir(root, 'codex', turn.session_id)
+    const current = JSON.parse(await readFile(join(session, 'current.json'), 'utf8'))
+    const statePath = join(session, current.turnKey, 'state.json')
+    const ready = await readFile(statePath, 'utf8')
+    await writeFile(statePath, JSON.stringify({ ...JSON.parse(ready), status: 'completed', result: { verdict: 'PASS', receiptPath: receipt, message: 'Earlier PASS' } }))
+    const runReview = vi.fn(async (request: HookReviewRequest) => hookReviewResponse(request, 'PASS', 0, receipt))
+    const stop = { ...turn, hook_event_name: 'Stop' }
+
+    if (interleave === 'continuation holds lock') {
+      await writeFile(join(dirname(statePath), 'stop.lock'), JSON.stringify({ version: 1, pid: process.pid, createdAt: new Date().toISOString(), token: randomUUID().replaceAll('-', '') }), { mode: 0o600 })
+      await expect(handleAgentHook(root, 'codex', stop, config(), { runReview })).resolves.toMatchObject({ decision: 'block' })
+      expect(runReview).not.toHaveBeenCalled()
+      return
+    }
+
+    let published = false
+    const now = () => {
+      if (!published) {
+        published = true
+        writeFileSync(statePath, ready)
+      }
+      return new Date()
+    }
+    await expect(handleAgentHook(root, 'codex', stop, config(), { now, runReview })).resolves.toBeUndefined()
+    expect(runReview).toHaveBeenCalledTimes(1)
+  })
+
+  it('rechecks the original turn diff when Codex repairs a failed Stop', async () => {
+    const root = await repo()
+    const turn = { session_id: 'repair-original', turn_id: 'anchored', cwd: root }
+    const tool = { ...turn, hook_event_name: 'PreToolUse' }
+    const stop = { ...turn, hook_event_name: 'Stop' }
+    const receipt = join(root, '.codetruss', 'receipts', 'repair-original.md')
+    await mkdir(dirname(receipt), { recursive: true })
+    await writeFile(receipt, '# test receipt\n')
+    const runReview = vi.fn()
+      .mockImplementationOnce((request: HookReviewRequest) => hookReviewResponse(request, 'FAILED', 2, receipt))
+      .mockImplementationOnce((request: HookReviewRequest) => hookReviewResponse(request, 'PASS', 0, receipt))
+    await expect(handleAgentHook(root, 'codex', tool, config())).resolves.toBeUndefined()
+    await writeFile(join(root, 'README.md'), 'initial change that triggered review\n')
+    await expect(handleAgentHook(root, 'codex', stop, config(), { runReview })).resolves.toMatchObject({ decision: 'block' })
+    await expect(handleAgentHook(root, 'codex', tool, config())).resolves.toBeUndefined()
+    await writeFile(join(root, 'README.md'), 'corrected change after the failure\n')
+    await expect(handleAgentHook(root, 'codex', { ...stop, stop_hook_active: true }, config(), { runReview })).resolves.toBeUndefined()
+    expect(runReview).toHaveBeenCalledTimes(2)
+    expect(runReview.mock.calls[1][0].baselineRef).toEqual(runReview.mock.calls[0][0].baselineRef)
+    expect(runReview.mock.calls[1][0].finalRef).not.toEqual(runReview.mock.calls[0][0].finalRef)
+  })
+
+  it('cleans an abandoned failed repair when a later Codex turn starts', async () => {
+    const root = await repo()
+    const turn = { session_id: 'abandoned-repair', turn_id: 'first', cwd: root }
+    const receipt = join(root, '.codetruss', 'receipts', 'abandoned.md')
+    await mkdir(dirname(receipt), { recursive: true })
+    await writeFile(receipt, '# test receipt\n')
+    const runReview = vi.fn(async (request: HookReviewRequest) => hookReviewResponse(request, 'FAILED', 2, receipt))
+    await handleAgentHook(root, 'codex', { ...turn, hook_event_name: 'PreToolUse' }, config())
+    await expect(handleAgentHook(root, 'codex', { ...turn, hook_event_name: 'Stop' }, config(), { runReview })).resolves.toMatchObject({ decision: 'block' })
+    const session = stateDir(root, 'codex', turn.session_id)
+    const current = JSON.parse(await readFile(join(session, 'current.json'), 'utf8'))
+    const old = join(session, current.turnKey)
+    const statePath = join(old, 'state.json')
+    const oldState = JSON.parse(await readFile(statePath, 'utf8'))
+    await expect(stat(join(old, 'object-store'))).resolves.toBeDefined()
+    await writeFile(statePath, JSON.stringify({ ...oldState, updatedAt: '2020-01-01T00:00:00.000Z' }))
+    await expect(handleAgentHook(root, 'codex', { ...turn, turn_id: 'next', hook_event_name: 'UserPromptSubmit', prompt: 'New request' }, config())).resolves.toBeUndefined()
+    await expect(stat(join(old, 'object-store'))).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(JSON.parse(await readFile(statePath, 'utf8'))).toMatchObject({ status: 'completed', result: { verdict: 'FAILED', receiptPath: receipt } })
+    await expect(stat(receipt)).resolves.toBeDefined()
+  })
+
+  it('refuses a tool without an exact turn identifier instead of reusing an older baseline', async () => {
+    const root = await repo()
+    const output = await handleAgentHook(root, 'codex', { hook_event_name: 'PreToolUse', session_id: 'missing-turn' }, config())
+    expect(output).toMatchObject({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny' } })
+  })
+
+  it.each([null, false, 0, '', { objectStoreVersion: 99 }, { baselineDirtyFiles: ['tampered'] }, { baselineCommit: 'a'.repeat(41) }, { baselineCommit: 'a'.repeat(40) }, { finalCommit: 'a'.repeat(40) }])('denies malformed existing pre-tool state without recapturing: %j', async replacement => {
+    const root = await repo()
+    const turn = { session_id: 'corrupt-pretool', turn_id: 'corrupt-turn', cwd: root }
+    await handleAgentHook(root, 'codex', { ...turn, hook_event_name: 'UserPromptSubmit', prompt: 'Task' }, config())
+    const dir = stateDir(root, 'codex', turn.session_id)
+    const current = JSON.parse(await readFile(join(dir, 'current.json'), 'utf8'))
+    const path = join(dir, current.turnKey, 'state.json')
+    const old = JSON.parse(await readFile(path, 'utf8'))
+    const value = replacement && typeof replacement === 'object' ? { ...old, ...replacement } : replacement
+    await writeFile(path, JSON.stringify(value))
+    const output = await handleAgentHook(root, 'codex', { ...turn, hook_event_name: 'PreToolUse' }, config())
+    expect(output).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } })
+    expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(value)
+  })
+
+  it('denies recapture when a turn loses state after a tool has edited files', async () => {
+    const root = await repo()
+    const turn = { session_id: 'missing-state', turn_id: 'edited-turn', cwd: root }
+    const event = { ...turn, hook_event_name: 'PreToolUse' }
+    expect(await handleAgentHook(root, 'codex', event, config())).toBeUndefined()
+    const dir = stateDir(root, 'codex', turn.session_id)
+    const current = JSON.parse(await readFile(join(dir, 'current.json'), 'utf8'))
+    const path = join(dir, current.turnKey, 'state.json')
+    await writeFile(join(root, 'README.md'), 'changed after capture\n')
+    await rm(path)
+
+    const output = await handleAgentHook(root, 'codex', event, config())
+    expect(output).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } })
+    await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('keeps a failed receipt visible when the same turn resumes with recovery tools', async () => {
+    const root = await repo()
+    const receipt = join(root, '.codetruss', 'receipts', 'failed.md')
+    await mkdir(dirname(receipt), { recursive: true })
+    await writeFile(receipt, '# failed review\n')
+    const turn = { session_id: 'failed-continue', turn_id: 'failed-turn', cwd: root }
+    const tool = { ...turn, hook_event_name: 'PreToolUse' }
+    const stop = { ...turn, hook_event_name: 'Stop' }
+    const runReview = vi.fn(async (request: HookReviewRequest) => hookReviewResponse(request, 'FAILED', 2, receipt))
+    expect(await handleAgentHook(root, 'codex', tool, config())).toBeUndefined()
+    expect(await handleAgentHook(root, 'codex', stop, config(), { runReview })).toMatchObject({ decision: 'block' })
+
+    expect(await handleAgentHook(root, 'codex', tool, config())).toBeUndefined()
+    expect(await handleAgentHook(root, 'codex', { ...stop, stop_hook_active: true }, config(), { runReview }))
+      .toMatchObject({ systemMessage: expect.stringContaining('CodeTruss FAILED') })
+    expect(runReview).toHaveBeenCalledTimes(1)
+  })
+
+  it('reviews overlapping turns using their own exact baseline', async () => {
+    const root = await repo()
+    const receipt = join(root, '.codetruss', 'receipts', 'overlap.md')
+    await mkdir(dirname(receipt), { recursive: true })
+    await writeFile(receipt, '# test receipt\n')
+    const input = { session_id: 'overlap', cwd: root }
+    for (const turn_id of ['a', 'b']) await handleAgentHook(root, 'codex', { ...input, turn_id, hook_event_name: 'PreToolUse' }, config())
+    await handleAgentHook(root, 'codex', { ...input, turn_id: 'a', hook_event_name: 'PreToolUse' }, config())
+    const runReview = vi.fn(async (request: HookReviewRequest) => hookReviewResponse(request, 'PASS', 0, receipt))
+    await expect(handleAgentHook(root, 'codex', { ...input, turn_id: 'b', hook_event_name: 'Stop' }, config(), { runReview })).resolves.toBeUndefined()
+    expect(runReview).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the user-prompt task when its first tool runs', async () => {
+    const root = await repo()
+    const turn = { session_id: 'normal-pretool', turn_id: 'normal-turn', cwd: root }
+    await handleAgentHook(root, 'codex', { ...turn, hook_event_name: 'UserPromptSubmit', prompt: 'Keep this exact task' }, config())
+    expect(await handleAgentHook(root, 'codex', { ...turn, hook_event_name: 'PreToolUse' }, config())).toBeUndefined()
+    const dir = stateDir(root, 'codex', turn.session_id)
+    const current = JSON.parse(await readFile(join(dir, 'current.json'), 'utf8'))
+    expect(JSON.parse(await readFile(join(dir, current.turnKey, 'state.json'), 'utf8')).task).toBe('Keep this exact task')
+  })
+
   it.each(['claude', 'codex'] as const)('never blocks a %s prompt when capture cannot even start', async (surface) => {
     const root = await repo()
     const output = await handleAgentHook(root, surface, {
@@ -1077,7 +1337,7 @@ describe('agent hook runtime', () => {
     })}\n`, { mode: 0o600 })
     const runReview = vi.fn()
 
-    const output = await handleAgentHook(root, 'codex', { ...promptA, hook_event_name: 'Stop' }, config(), { runReview })
+    const output = await handleAgentHook(root, 'codex', { ...promptA, turn_id: undefined, hook_event_name: 'Stop' }, config(), { runReview })
 
     expect(output).toEqual({ decision: 'block', reason: expect.stringContaining('invalid current selector') })
     expect(runReview).not.toHaveBeenCalled()
@@ -1107,7 +1367,7 @@ describe('agent hook runtime', () => {
     await writeFile(currentPath, `${JSON.stringify(mutate(current))}\n`, { mode: 0o600 })
     const runReview = vi.fn()
 
-    const output = await handleAgentHook(root, 'codex', { ...prompt, hook_event_name: 'Stop' }, config(), { runReview })
+    const output = await handleAgentHook(root, 'codex', { ...prompt, turn_id: undefined, hook_event_name: 'Stop' }, config(), { runReview })
 
     expect(output).toEqual({ decision: 'block', reason: expect.stringContaining('invalid current selector') })
     expect(runReview).not.toHaveBeenCalled()
@@ -2674,7 +2934,8 @@ describe('agent hook runtime', () => {
       hook_event_name: 'Stop',
       background_tasks: [],
     }, config(), { runReview })
-    expect(duplicate).toEqual({ systemMessage: expect.stringContaining('still finalizing') })
+    expect(duplicate).toEqual({ decision: 'block', reason: expect.stringContaining('already in progress') })
+    expect(JSON.parse(await readFile(lockPath, 'utf8'))).toMatchObject({ token: replacementToken })
     expect(runReview).toHaveBeenCalledTimes(1)
   }, 30_000)
 

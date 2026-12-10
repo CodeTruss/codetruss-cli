@@ -7,7 +7,8 @@ export type HookGroup = { matcher?: string; hooks?: HookHandler[]; [key: string]
 export type HookDocument = { hooks?: Record<string, unknown>; [key: string]: unknown }
 
 export const AGENT_EVENTS = ['UserPromptSubmit', 'PostToolUse', 'Stop'] as const
-export type AgentEvent = typeof AGENT_EVENTS[number]
+export type AgentEvent = typeof AGENT_EVENTS[number] | 'PreToolUse'
+export const agentEvents = (surface: AgentSurface): readonly AgentEvent[] => surface === 'codex' ? ['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'] : AGENT_EVENTS
 
 // The internal Stop review has a five-minute hard deadline. Keep the installed
 // agent envelope wider so it can persist a failure result and clean private Git
@@ -95,10 +96,10 @@ export function agentEventMatcher(event: AgentEvent): string | undefined {
 }
 
 export function agentHandler(surface: AgentSurface, event: AgentEvent): HookHandler {
-  const timeout = event === 'PostToolUse' ? 10 : event === 'UserPromptSubmit' ? 60 : STOP_HOOK_TIMEOUT_SECONDS
+  const timeout = event === 'PostToolUse' ? 10 : (event === 'UserPromptSubmit' || event === 'PreToolUse') ? 60 : STOP_HOOK_TIMEOUT_SECONDS
   const statusMessage = event === 'PostToolUse'
     ? 'Checking scope with CodeTruss'
-    : event === 'UserPromptSubmit'
+    : (event === 'UserPromptSubmit' || event === 'PreToolUse')
       ? 'Capturing CodeTruss turn baseline'
       : 'Writing CodeTruss review receipt'
   return { type: 'command', ...agentCommand(surface), timeout, statusMessage }

@@ -2,7 +2,7 @@ import { lstat, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { loadConfig } from './config.js'
 import {
-  AGENT_EVENTS,
+  agentEvents,
   agentEventMatcher,
   agentHandler,
   agentSettingsPath,
@@ -87,7 +87,7 @@ async function inspectAgentHook(root: string, surface: AgentSurface, add: AddChe
     add({ level: 'error', target: surface, message: error instanceof Error ? error.message : String(error), path })
     return
   }
-  for (const event of AGENT_EVENTS) {
+  for (const event of agentEvents(surface)) {
     let groups: HookGroup[]
     try {
       groups = eventGroups(doc, path, event)

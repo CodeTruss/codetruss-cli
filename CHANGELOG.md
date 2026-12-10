@@ -3,15 +3,21 @@
 CodeTruss CLI follows semantic versioning. Release artifacts and their SHA-256
 checksums are published at <https://codetruss.com/downloads/codetruss-cli-latest.json>.
 
-The current public release is [v0.2.64 on GitHub](https://github.com/CodeTruss/codetruss-cli/releases/tag/v0.2.64),
+The current public release is [v0.2.65 on GitHub](https://github.com/CodeTruss/codetruss-cli/releases/tag/v0.2.65),
 distributed from <https://codetruss.com/downloads/codetruss-cli-latest.json>.
 npm publication is a separate, manually dispatched step, so the npm `latest`
-tag can trail the website and the GitHub release; the dispatch for this
-version accompanies the release.
+tag can trail the website and the GitHub release.
 Entries explicitly marked `(unpublished)` are retained release candidates that
 were superseded before distribution.
 
 ## Unreleased
+
+## 0.2.65 — 2026-12-10
+
+- `codetruss metrics` counts receipts signed by any trusted key configured for the repository.
+- Codex captures the baseline before the first tool on a continued turn and resumes from a verified prior review. A failed review can be repaired for up to an hour.
+- Stop reviews give verification five minutes and leave time to write the receipt before the host deadline.
+- The local scanner preserves executable expressions after TypeScript assertions. Once the Git exclude rule is present, later evidence checks skip the lock.
 
 ## 0.2.64 — 2026-08-14
 

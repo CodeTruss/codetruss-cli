@@ -2,6 +2,8 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { INTERNAL_HOOK_WORK_BUDGET_MS, VERIFICATION_TIMEOUT_MS } from '../src/git.js'
+import { REVIEW_TIMEOUT_MS } from '../src/hook-runtime.js'
 import { installHooks } from '../src/hooks.js'
 
 const temporaryDirectories: string[] = []
@@ -29,5 +31,9 @@ describe('installed agent hook deadlines', () => {
     const timeout = document.hooks.Stop.flatMap((group) => group.hooks)[0]?.timeout
     expect(timeout).toBe(360)
     expect(timeout).toBeGreaterThan(5 * 60)
+    // Nested deadlines: internal work < child review < host Stop, each with cleanup room.
+    expect(VERIFICATION_TIMEOUT_MS).toBe(5 * 60 * 1_000)
+    expect(REVIEW_TIMEOUT_MS - INTERNAL_HOOK_WORK_BUDGET_MS).toBeGreaterThanOrEqual(30_000)
+    expect(timeout! * 1_000 - REVIEW_TIMEOUT_MS).toBeGreaterThanOrEqual(30_000)
   })
 })
